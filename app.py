@@ -1,59 +1,139 @@
 
 import streamlit as st
+import subprocess
+import shutil
 import os
 import json
 from pathlib import Path
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
 
-st.set_page_config(page_title="JOSHI CLOUD", page_icon="☁️")
-
-st.title("☁️ JOSHI CLOUD")
-st.subheader("Mobile Video Upload")
-
-video = st.file_uploader(
-    "Apni recording upload karo",
-    type=["mp4", "mov", "mkv"]
+st.set_page_config(
+    page_title="JOSHI CLOUD",
+    page_icon="☁️",
+    layout="centered"
 )
 
-if video:
-    st.success("Video select ho gayi!")
+BASE = Path("/tmp/JOSHI_CLOUD")
+SOURCE = BASE / "Uploads"
+OUTPUT = BASE / "Shorts"
 
-    if st.button("Upload to Google Drive"):
-        with st.spinner("Uploading..."):
-            path = Path("/tmp") / video.name
-            path.write_bytes(video.getbuffer())
+SOURCE.mkdir(parents=True, exist_ok=True)
+OUTPUT.mkdir(parents=True, exist_ok=True)
 
-            info = json.loads(
-                os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
-            )
+VIDEO = SOURCE / "current_video.mp4"
 
-            credentials = service_account.Credentials.from_service_account_info(
-                info,
-                scopes=["https://www.googleapis.com/auth/drive"]
-            )
+st.title("☁️ JOSHI CLOUD")
+st.subheader("Personal Video to Shorts Studio")
 
-            drive = build("drive", "v3", credentials=credentials)
+st.write("Upload your recording and create 3 vertical Shorts.")
 
-            metadata = {
-                "name": video.name,
-                "parents": [os.environ["DRIVE_QUEUE_FOLDER_ID"]]
-            }
+st.info("Current storage: Temporary. Files may be lost when the app restarts.")
 
-            media = MediaFileUpload(
-                str(path),
-                mimetype=video.type,
-                resumable=True
-            )
+uploaded = st.file_uploader(
+    "Select your video",
+    type=["mp4", "mov", "mkv"],
+    key="video_upload"
+)
 
-            result = drive.files().create(
-                body=metadata,
-                media_body=media,
-                fields="id,name"
-            ).execute()
+if uploaded:
+    st.write("Selected:", uploaded.name)
+    st.write("Size:", round(uploaded.size / (1024 * 1024), 2), "MB")
 
-            path.unlink(missing_ok=True)
+    if st.button("SAVE / REPLACE VIDEO"):
+        with st.spinner("Saving video..."):
+            temp = SOURCE / "new_upload.tmp"
 
-        st.success("Video Google Drive mein upload ho gayi!")
-        st.write("File:", result["name"])
+            with open(temp, "wb") as f:
+                f.write(uploaded.getbuffer())
+
+            os.replace(temp, VIDEO)
+
+            for file in OUTPUT.glob("*.mp4"):
+                file.unlink()
+
+        st.success("Video saved successfully!")
+
+if VIDEO.exists():
+    st.success("Your current video is saved in this app session.")
+    st.write("File size:", round(VIDEO.stat().st_size / (1024*1024), 2), "MB")
+
+    if st.button("GENERATE 3 SHORTS"):
+        if not shutil.which("ffmpeg"):
+            st.error("FFmpeg is not installed on the server.")
+        else:
+            progress = st.progress(0)
+            status = st.empty()
+
+            try:
+                probe = subprocess.run(
+                    [
+                        "ffprobe", "-v", "error",
+                        "-show_entries", "format=duration",
+                        "-of", "json", str(VIDEO)
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True
+                )
+
+                duration = float(json.loads(probe.stdout)["format"]["duration"])
+                clip_length = 40
+
+                if duration < 3 * clip_length:
+                    st.error("Video is too short for 3 separate 40-second clips.")
+                else:
+                    # Three evenly spaced clips from the recording.
+                    starts = [
+                        0,
+                        max(0, (duration - clip_length) / 2),
+                        max(0, duration - clip_length)
+                    ]
+
+                    for i, start in enumerate(starts):
+                        status.write(f"Creating Short {i+1}/3...")
+
+                        output = OUTPUT / f"JOSHI_SHORT_{i+1}.mp4"
+
+                        subprocess.run(
+                            [
+                                "ffmpeg", "-y",
+                                "-ss", str(start),
+                                "-i", str(VIDEO),
+                                "-t", str(clip_length),
+                                "-vf",
+                                "scale=1080:1920:force_original_aspect_ratio=decrease,"
+                                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2",
+                                "-c:v", "libx264",
+                                "-preset", "ultrafast",
+                                "-c:a", "aac",
+                                str(output)
+                            ],
+                            capture_output=True,
+                            check=True
+                        )
+
+                        progress.progress((i + 1) / 3)
+
+                    status.success("All 3 Shorts are ready!")
+
+            except Exception as e:
+                st.error("Processing failed: " + str(e))
+
+    st.divider()
+    st.subheader("Generated Shorts")
+
+    for short in sorted(OUTPUT.glob("*.mp4")):
+        with open(short, "rb") as f:
+            data = f.read()
+
+        st.download_button(
+            label="Download " + short.name,
+            data=data,
+            file_name=short.name,
+            mime="video/mp4",
+            key=short.name
+        )
+
+else:
+    st.warning("No video saved yet. Upload a video above.")
+
+st.caption("JOSHI CLOUD | JOSHI DEVELOPER")
